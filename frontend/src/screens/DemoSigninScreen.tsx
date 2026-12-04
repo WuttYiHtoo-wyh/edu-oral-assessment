@@ -60,7 +60,7 @@ export function DemoSigninScreen({ data, onSignedIn }: { data: CurrentData; onSi
                 autoFocus
                 autoComplete="name"
                 maxLength={60}
-                placeholder="e.g. Sarah Lim"
+                placeholder="e.g. Suga of BTS"
                 className="mt-2 h-12 w-full rounded-xl bg-white/10 px-4 text-white ring-1 ring-white/20 placeholder:text-navy-300 focus:outline-none focus:ring-2 focus:ring-gold-400"
               />
             </label>

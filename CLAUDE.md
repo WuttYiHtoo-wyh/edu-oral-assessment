@@ -4,40 +4,54 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-AI Online Assessor for eduCLaaS: a summative, spoken (oral) assessment where an AI assessor asks module questions aloud, the learner answers by voice, and answers are marked against a rubric. **`plan.md` is the source of truth** for product decisions (logged as D1, D2, …), screen designs (§5), rubric (§7) and phases (§14). Check it before changing behaviour, and record new decisions there.
+AI Online Assessor for eduCLaaS: a summative, spoken (oral) assessment where an AI assessor asks module questions aloud, the learner answers by voice, and answers are marked against a rubric. **`plan.md` is the source of truth** for product decisions (logged as D1, D2, …), screen designs (§5), follow-up rules (§6.1), rubric (§7) and phases (§14). Check it before changing behaviour, and record new decisions there.
 
 Working rules agreed with the user:
-- Ask clarification questions **one at a time**, in plain language.
+- Suggest options with a recommendation before building ("suggest me first"), and ask clarification questions **one at a time**, in plain language.
 - Learner experience comes before admin features.
-- Don't move to the next phase without the user's approval of the current one.
+- Get the user's approval before starting each new phase or step.
 
 ## Status
 
-Phase 1 (clickable prototype) is in `frontend/`. AI, transcription and TTS are **mocked**; there is no backend yet. Planned stack for later phases: Django + DRF backend, PostgreSQL, OpenAI API (transcription, TTS, LLM), free hosting.
+- Phase 1 (React prototype, dark "exam studio" design) is approved.
+- Phase 2 Steps 1–2 are done: Django backend (sessions, random draw, rules enforced on the server) and real answer recording with upload.
+- Step 3 (OpenAI transcription and cached TTS, D25) is built; it needs `OPENAI_API_KEY` in `backend/.env` (copy `.env.example`; never commit `.env`). Without a key, everything falls back to mock transcripts and the browser voice. Known gaps are listed in plan.md §15a (the interrupted-recording gap is fixed, D24).
+- Phase 3 Step 1 (AI follow-up decisions, D26) is done. Phase 4 Step 1 (AI double marking, D27) is done. In mock mode (no key) marking uses the sample marks.
 
-## Commands (run in `frontend/`)
+## Commands
 
+Backend (`backend/`, Windows venv):
 ```
-npm install
-npm run dev       # Vite dev server, http://localhost:5173
-npm run build     # tsc -b type-check + production build
-npm run lint      # oxlint
+.venv\Scripts\python manage.py runserver 127.0.0.1:8000
+.venv\Scripts\python manage.py test assessments                       # all tests
+.venv\Scripts\python manage.py test assessments.tests.AssessmentFlowTests.test_full_run_marks_and_blocks_second_attempt   # one test
+.venv\Scripts\python manage.py seed_demo                              # (re)load sample data, idempotent
+.venv\Scripts\python manage.py makemigrations assessments && .venv\Scripts\python manage.py migrate
 ```
 
-There is no test suite yet.
+Frontend (`frontend/`): `npm run dev` (http://localhost:5173, proxies `/api` and `/media` to Django on :8000), `npm run build` (type-check + build), `npm run lint` (oxlint). There are no frontend tests yet.
 
-## Frontend architecture
+Both servers must run together for the app to work.
 
-React 19 + TypeScript (Vite), Tailwind CSS v4 (via `@tailwindcss/vite`, no tailwind.config), Motion (`motion/react`) for animation. No router: `App.tsx` holds a `screen` state and switches between the 7 screens in `src/screens/` (access → welcome → device → meet → room → marking → results).
+## Backend architecture (`backend/assessments/`)
 
-- `src/index.css`: the `@theme` block is the whole brand theme (navy `#193E6B`, gold `#B3A125` from the logo). Gold fails text contrast on white, so use `gold-700` for gold text.
-- `src/data/mock.ts`: all sample data (learner, assessment settings, questions with mock answers, follow-ups and rubric scores). Later replaced by the Django API.
-- `src/lib/mic.tsx`: `MicProvider` requests the microphone once (on the device check) and shares the stream. `useLevel('mic' | 'synthetic' | 'off')` drives the orb and waveforms, simulating levels when there is no microphone.
-- `src/lib/speech.ts`: the assessor voice uses browser `speechSynthesis` as a stand-in for OpenAI TTS. `speak()` always resolves (it falls back to the estimated reading time) so flows never stall.
-- `src/screens/AssessmentRoom.tsx`: the core state machine: `speaking → thinking → recording → transcribing → considering → (follow-up | next question | closing)`. Async steps run in effects keyed on `phase` with cancellation, so they are safe under StrictMode. `ControlBar` is remounted per phase (React `key`) so its `useCountdown` timer restarts cleanly.
-- Design direction is the immersive "exam studio" (plan.md D21): `PageShell tone="dark"` on every screen. The `@media print` block in `index.css` turns the results page back into a light document for the PDF. PageShell provides `ToneContext`, so `Card`, `Checkbox` and `Eyebrow` adapt automatically; buttons on dark pages use the `gold` (main action), `light`, `onDark` and `ghostDark` variants.
-- `src/components/AssessorOrb.tsx`: the assessor presence, a fluid blob drawn on `<canvas>` (states idle, speaking, listening, thinking). Props are read through a ref, so the animation loop isn't restarted on every level update.
-- `src/components/SpokenText.tsx` + the `onWord` callback of `speak()`: word-by-word captions. `RecordButton.tsx`: the morphing record button with a circular timer ring.
-- `src/components/PrototypePanel.tsx`: a review-only tool for jumping between screens, simulating errors and muting the voice. Remove it before production.
+- `models.py`: content (`Criterion`, `GradeBand`, `Assessment` with timing settings, `Question` with must-have points and a follow-up prompt), activity (`Learner`, `Session` = the single attempt, `SessionQuestion` = drawn question + order + follow-up decision log, `Answer`), and output (`Result`, `QuestionMark`). Product rules are DB constraints: one session per learner and assessment, one answer per (question, main/follow-up).
+- `services.py`: all flow logic. `start_or_resume` (draws questions with distinct topics), `current_position` (the next expected answer), `submit_answer` (enforces order and single recording, then returns the next step; idempotent on the browser's `client_id`, so a retried upload returns the saved answer instead of 409), `mark_session`, and `recording_started` (called on Start answer: records the start time; a second call for the same answer marks it interrupted and returns the wall-clock time left, at least `MIN_RESUME_SECONDS`). `transcribe` uses OpenAI when enabled (status `ok`/`failed`/`none`/`mock`; failures keep the recording, admin action "Retry transcription"); `decide_follow_up` calls `ai.decide_follow_up` (point-by-point must-have check, structured JSON; any failure or unusable transcript means no follow-up; audit in `SessionQuestion.follow_up_detail`); `mark_session` claims a per-session lock (`marking_started_at`, so a duplicate request waits instead of paying twice), then calls `marking.py` (two parallel runs per answer, a third on disagreement, evidence quotes checked against the transcript, follow-up can only add credit, review flags) and writes `Result` and `QuestionMark` in one transaction. `FlowError` turns rule violations into 4xx responses.
+- `views.py` / `urls.py`: plain `@api_view` functions returning camelCase JSON. No auth (single demo learner, D15); `REST_FRAMEWORK` auth classes are empty so POSTs don't need CSRF. `dev/reset/` only works when DEBUG is on.
+- `ai.py`: the only place the OpenAI client is used (`ai_enabled()` = `AI_MODE` is openai and a key is set). `transcribe_audio`, `get_or_create_speech` (cached `SpeechClip` keyed by a hash of model, voice, instructions and text), and an `AIUsage` row per call. `script.py` holds the assessor's fixed lines, served in `GET /api/current/` as `script` so spoken and cached text match; `POST /api/practice/transcribe/` transcribes the practice answer in memory (never saved or marked). `GET /api/speech/?text=` only voices script lines, questions and follow-up prompts. Commands: `generate_speech` (pre-generate voice), `ai_usage_report`, `evaluate_marking` (marks the calibration answers; about 4 min and 64 requests), `evaluate_follow_ups` (runs the calibration answers in `calibration.py`, generated from `docs/test-answers.md`, through the real model; costs a few cents). Tests patch `assessments.ai._client` (`FakeOpenAI` answers by schema name) and force `ASSESSMENT_AI_MODE='mock'` elsewhere, so they never call OpenAI; marking tests set `ASSESSMENT_MARKING_PARALLEL=False` because in-memory SQLite is per connection.
+- `demo_content.py`: sample question bank plus mock transcripts and marks keyed by question code; `seed_demo` loads it.
+- Recordings: `Answer.audio` is saved under `media/answers/session_<id>/q<n>_<main|followup>.<ext>`; a `post_delete` signal deletes the file. Uploads are limited by `ASSESSMENT_MAX_AUDIO_BYTES` (25 MB) to `audio/*` or `video/webm`. The admin answer inline has an audio player.
 
-Key product rules reflected in the UI: one recording per answer (no re-record), fixed question order, at most one follow-up and only when needed, results shown as "Provisional", and typed answers shown as a disabled "Coming soon" placeholder.
+## Frontend architecture (`frontend/src/`)
+
+React 19 + TypeScript (Vite), Tailwind CSS v4 (`@tailwindcss/vite`, no tailwind.config), Motion (`motion/react`). No router: `App.tsx` loads `GET /api/current/` into `AppDataContext` (`lib/appData.tsx`), then switches `screen` across access → welcome → device → meet → room → marking → results. Sign-in offers resume or view-results based on the session status.
+
+- `lib/api.ts`: typed client and response types for every endpoint.
+- `screens/AssessmentRoom.tsx`: `AssessmentRoom` starts or resumes the session; `Room` runs the state machine `speaking → thinking → recording → transcribing (POST answer) → considering (apply the server's next step) → follow-up | next | closing`. Async steps run in effects keyed on `phase` with cancellation, so they are StrictMode-safe. `ControlBar` is remounted per phase (React `key`) to restart its countdown. Conversation history is rebuilt from the server on resume.
+- Recording pipeline: `lib/recorder.ts` (`useRecorder`, MediaRecorder on the shared mic stream, picks webm/ogg/mp4) → on submit the recording is saved to IndexedDB (`lib/pendingStore.ts`) with a `clientId` → uploaded as multipart with retries (`uploadWithRetry`, waits for `online`) → removed from IndexedDB once the server confirms. On load, `AssessmentRoom` uploads any recording left in IndexedDB that matches the server's position and deletes stale ones. Without microphone access, answers are sent without audio (prototype mode banner).
+- `MarkingScreen` calls `POST complete` while animating; the last stage waits for the real result.
+- Design (D21): `PageShell tone="dark"` on every screen; `ToneContext` makes `Card`, `Checkbox` and `Eyebrow` adapt; buttons on dark pages use the `gold`, `light`, `onDark` and `ghostDark` variants. Theme colours live only in the `@theme` block in `index.css` (navy `#193E6B`, gold `#B3A125`; use `gold-700` for gold text on light backgrounds). The `@media print` block turns results into a light PDF.
+- `lib/speech.ts`: `speak()` plays `/api/speech/` audio when `CurrentData.voice` is `openai` (captions follow playback position), falling back to browser `speechSynthesis`; `prefetchSpeech` warms the cache.
+- `components/AssessorOrb.tsx` (canvas blob, reads props through a ref), `SpokenText.tsx` + `speak(text, onWord)` (word-by-word captions), `RecordButton.tsx` (morphing button with a timer ring).
+- `lib/mic.tsx`: the microphone is requested once on the device check and shared; `useLevel` simulates levels without a microphone.
+- `components/PrototypePanel.tsx`: review-only tool, button labelled "Test tools" (jump to a screen, simulate errors, reset the attempt, mute the voice). Remove it before production.

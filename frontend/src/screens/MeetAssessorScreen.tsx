@@ -6,16 +6,24 @@ import { RecordButton } from '../components/RecordButton'
 import { SpokenText } from '../components/SpokenText'
 import { Waveform } from '../components/Waveform'
 import { Button, Chip, Eyebrow } from '../components/ui'
-import { assessorIntro, practiceMockAnswer, practiceQuestion } from '../data/mock'
-import { useLevel } from '../lib/mic'
+import { useAppData } from '../lib/appData'
+import { api } from '../lib/api'
+import { useLevel, useMic } from '../lib/mic'
+import { useRecorder } from '../lib/recorder'
 import { cancelSpeech, speak } from '../lib/speech'
 
 type Phase = 'intro' | 'ask' | 'ready' | 'recording' | 'processing' | 'done'
 
 export function MeetAssessorScreen({ onBegin }: { onBegin: () => void }) {
+  const { script } = useAppData()
+  const assessorIntro = script.intro
+  const practiceQuestion = script.practiceQuestion
   const [phase, setPhase] = useState<Phase>('intro')
   const [line, setLine] = useState(0)
   const [word, setWord] = useState<number | null>(-1)
+  const [practice, setPractice] = useState<{ text: string; problem?: string } | null>(null)
+  const mic = useMic()
+  const recorder = useRecorder(mic.stream)
 
   const orb: OrbState =
     phase === 'intro' || phase === 'ask'
@@ -44,7 +52,7 @@ export function MeetAssessorScreen({ onBegin }: { onBegin: () => void }) {
       cancelled = true
       cancelSpeech()
     }
-  }, [phase])
+  }, [phase, assessorIntro])
 
   useEffect(() => {
     if (phase !== 'ask') return
@@ -58,13 +66,30 @@ export function MeetAssessorScreen({ onBegin }: { onBegin: () => void }) {
       cancelled = true
       cancelSpeech()
     }
-  }, [phase])
+  }, [phase, practiceQuestion])
 
-  useEffect(() => {
-    if (phase !== 'processing') return
-    const id = setTimeout(() => setPhase('done'), 1300)
-    return () => clearTimeout(id)
-  }, [phase])
+  // The practice answer is transcribed so the learner can check they are heard clearly. It is never saved or marked.
+  const startPractice = () => {
+    cancelSpeech()
+    recorder.start()
+    setPhase('recording')
+  }
+  const finishPractice = async () => {
+    setPhase('processing')
+    const rec = await recorder.stop()
+    try {
+      const r = await api.practiceTranscribe(rec?.blob ?? null, rec?.mimeType ?? '')
+      const text = r.transcript.trim()
+      setPractice(
+        text
+          ? { text }
+          : { text: '', problem: 'We couldn’t hear anything. Check that your microphone is on and close enough, then try again.' },
+      )
+    } catch {
+      setPractice({ text: '', problem: 'We couldn’t check your practice answer right now, but you can still continue.' })
+    }
+    setPhase('done')
+  }
 
   const caption = phase === 'intro' ? assessorIntro[line] : practiceQuestion
   const showButton = phase === 'ready' || phase === 'recording'
@@ -118,7 +143,7 @@ export function MeetAssessorScreen({ onBegin }: { onBegin: () => void }) {
                 progress={1}
                 level={level}
                 label={phase === 'recording' ? 'Finish practice answer' : 'Start practice answer'}
-                onClick={() => setPhase(phase === 'recording' ? 'processing' : 'recording')}
+                onClick={phase === 'recording' ? finishPractice : startPractice}
               />
               <p className="text-sm font-medium text-white">
                 {phase === 'recording' ? 'Finish practice answer' : 'Start practice answer'}
@@ -138,10 +163,15 @@ export function MeetAssessorScreen({ onBegin }: { onBegin: () => void }) {
                   <p className="text-xs font-medium uppercase tracking-wider text-navy-300">
                     Your practice answer (transcribed)
                   </p>
-                  <p className="mt-2 leading-relaxed text-white">“{practiceMockAnswer}”</p>
+                  {practice?.text ? (
+                    <p className="mt-2 leading-relaxed text-white">“{practice.text}”</p>
+                  ) : (
+                    <p className="mt-2 leading-relaxed text-gold-300">{practice?.problem}</p>
+                  )}
                   <p className="mt-3 text-sm text-navy-200">
-                    That’s how it works. In the real assessment you get{' '}
-                    <strong className="text-gold-300">one recording per answer</strong>.
+                    {practice?.text && 'Does this match what you said? If not, try again and speak a little closer to the microphone. '}
+                    In the real assessment you get <strong className="text-gold-300">one recording per answer</strong>.
+                    This practice answer is not saved or marked.
                   </p>
                 </div>
                 <div className="flex flex-col gap-2">

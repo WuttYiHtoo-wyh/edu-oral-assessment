@@ -6,11 +6,15 @@ import { SpokenText } from '../components/SpokenText'
 import { Waveform } from '../components/Waveform'
 import { Brand, Button, Chip, Modal } from '../components/ui'
 import { CheckIcon, ClockIcon, FlagIcon, KeyboardIcon, ReplayIcon } from '../components/icons'
-import { assessment, closingLine, questions } from '../data/mock'
-import { useCountdown, useElapsed } from '../lib/hooks'
-import { useLevel } from '../lib/mic'
+import { StatusScreen } from '../components/StatusScreen'
+import { api, ApiError, type AssessmentSettings, type NextStep, type SessionState } from '../lib/api'
+import { useAppData } from '../lib/appData'
+import { useCountdown, useElapsed, useOnline } from '../lib/hooks'
+import { useLevel, useMic } from '../lib/mic'
+import { newClientId, pendingStore, type PendingAnswer } from '../lib/pendingStore'
+import { useRecorder } from '../lib/recorder'
 import { formatClock } from '../lib/scoring'
-import { cancelSpeech, speak } from '../lib/speech'
+import { cancelSpeech, prefetchSpeech, speak } from '../lib/speech'
 
 // States of one question (plan.md §5.5).
 type Phase = 'speaking' | 'thinking' | 'recording' | 'transcribing' | 'considering' | 'closing'
@@ -20,57 +24,203 @@ type Turn = {
   role: 'assessor' | 'learner' | 'note'
   text: string
   tag?: string
-  turnKey?: string
+  answerId?: number
+  interrupted?: boolean
 }
-
-const ordinal = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten']
 
 const statusText: Record<Phase, string> = {
   speaking: 'The assessor is speaking…',
   thinking: 'Your thinking time. Start whenever you’re ready.',
   recording: 'Listening… take your time.',
-  transcribing: 'Your answer is saved. Getting it down in writing…',
+  transcribing: 'Your answer is saved on this device. Uploading and transcribing…',
   considering: 'The assessor is considering your answer…',
   closing: 'The assessor is speaking…',
 }
 
-export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) => void }) {
-  const [qIndex, setQIndex] = useState(0)
-  const [isFollowUp, setIsFollowUp] = useState(false)
-  const [phase, setPhase] = useState<Phase>('speaking')
-  const [queue, setQueue] = useState<string[]>(['Let’s begin. Here is question one.', questions[0].text])
-  const [turns, setTurns] = useState<Turn[]>([
-    { id: 'p0', role: 'note', text: 'Let’s begin. Here is question one.' },
-    { id: 'q-0-m', role: 'assessor', text: questions[0].text, tag: 'Question 1' },
-  ])
+/** Starts (or resumes) the learner's single attempt, then runs the room. */
+export function AssessmentRoom({
+  consent,
+  integrity,
+  onComplete,
+}: {
+  consent: boolean
+  integrity: boolean
+  onComplete: (sessionId: number) => void
+}) {
+  const { assessment } = useAppData()
+  const [loaded, setLoaded] = useState<{ session: SessionState; recovered: PendingAnswer | null } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const s = await api.startSession(consent, integrity)
+      // A recording saved on this device but never confirmed by the server (closed tab, lost connection).
+      const pending = await pendingStore.all()
+      const pos = s.position
+      let recovered: PendingAnswer | null = null
+      for (const p of pending) {
+        if (p.sessionId === s.id && pos && p.index === pos.index && p.isFollowUp === pos.isFollowUp) recovered = p
+        else await pendingStore.remove(p.clientId) // stale: already saved, or from an old attempt
+      }
+      if (!cancelled) setLoaded({ session: s, recovered })
+    })().catch((e: Error) => !cancelled && setError(e.message))
+    return () => {
+      cancelled = true
+    }
+  }, [consent, integrity, attempt])
+
+  if (error)
+    return (
+      <StatusScreen
+        step={4}
+        error
+        title="We couldn’t start your assessment"
+        message={error}
+        onRetry={() => {
+          setError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  if (!loaded) return <StatusScreen step={4} title="Preparing your assessment…" />
+  return <Room {...loaded} assessment={assessment} onComplete={onComplete} />
+}
+
+/** Conversation history rebuilt from the server, so a resumed session shows earlier answers. */
+function initialTurns(session: SessionState, preface: string): Turn[] {
+  const turns: Turn[] = []
+  const pos = session.position
+  for (const q of session.questions) {
+    if (pos && q.index > pos.index) break
+    const main = q.answers.find((a) => !a.isFollowUp)
+    const follow = q.answers.find((a) => a.isFollowUp)
+    if (pos && q.index === pos.index && !pos.isFollowUp) break
+    turns.push({ id: `q-${q.index}-m`, role: 'assessor', text: q.text, tag: `Question ${q.index + 1}` })
+    if (main)
+      turns.push({ id: `a-${main.id}`, role: 'learner', text: main.transcript, answerId: main.id, interrupted: main.interrupted })
+    if (q.followUpText) {
+      turns.push({ id: `q-${q.index}-f`, role: 'assessor', text: q.followUpText, tag: 'Follow-up' })
+      if (follow)
+        turns.push({
+          id: `a-${follow.id}`,
+          role: 'learner',
+          text: follow.transcript,
+          answerId: follow.id,
+          interrupted: follow.interrupted,
+        })
+    }
+  }
+  if (pos) {
+    const q = session.questions[pos.index]
+    turns.push({ id: 'p-start', role: 'note', text: preface })
+    if (!pos.isFollowUp) turns.push({ id: `q-${q.index}-m`, role: 'assessor', text: q.text, tag: `Question ${q.index + 1}` })
+  }
+  return turns
+}
+
+/** Upload with automatic retries; waits for the connection to return when offline. */
+async function uploadWithRetry(p: PendingAnswer) {
+  const delays = [1000, 3000, 6000]
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api.submitAnswer(p)
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : 0
+      const retryable = status === 0 || status >= 500
+      if (!retryable || attempt >= delays.length) throw e
+      if (!navigator.onLine) {
+        await new Promise<void>((r) => window.addEventListener('online', () => r(), { once: true }))
+      }
+      await new Promise((r) => setTimeout(r, delays[attempt]))
+    }
+  }
+}
+
+function Room({
+  session,
+  recovered,
+  assessment,
+  onComplete,
+}: {
+  session: SessionState
+  recovered: PendingAnswer | null
+  assessment: AssessmentSettings
+  onComplete: (sessionId: number) => void
+}) {
+  const questions = session.questions
+  const start = session.position ?? { index: questions.length - 1, isFollowUp: false }
+  const resumed = session.questions.some((q) => q.answers.length > 0)
+  // A recording saved on this device (recovered) means the answer was finished, not interrupted.
+  const interruptedLeft = recovered ? null : (session.position?.interruptedRemainingSeconds ?? null)
+  const { script } = useAppData()
+  const closingLine = script.closing
+  const startPreface =
+    interruptedLeft !== null
+      ? script.interrupted[start.index]
+      : resumed
+        ? script.welcomeBack[start.index]
+        : script.begin
+  const startText = start.isFollowUp ? (questions[start.index].followUpText ?? '') : questions[start.index].text
+
+  const [qIndex, setQIndex] = useState(start.index)
+  const [isFollowUp, setIsFollowUp] = useState(start.isFollowUp)
+  const [followUps, setFollowUps] = useState<Record<number, string>>(() =>
+    Object.fromEntries(questions.filter((q) => q.followUpText).map((q) => [q.index, q.followUpText as string])),
+  )
+  const [phase, setPhase] = useState<Phase>(recovered ? 'transcribing' : session.position ? 'speaking' : 'closing')
+  const [queue, setQueue] = useState<string[]>(session.position ? [startPreface, startText] : [closingLine])
+  const [turns, setTurns] = useState<Turn[]>(() => initialTurns(session, startPreface))
   const [replaysLeft, setReplaysLeft] = useState(assessment.replaysPerQuestion)
+  // Answer time for the current answer when it differs from the normal limit (an interrupted answer).
+  const [answerLimit, setAnswerLimit] = useState<number | null>(interruptedLeft)
   const [replaying, setReplaying] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const [flags, setFlags] = useState<Record<string, boolean>>({})
+  const [flags, setFlags] = useState<Record<number, boolean>>(() =>
+    Object.fromEntries(questions.flatMap((q) => q.answers.map((a) => [a.id, a.flagged]))),
+  )
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [submitKey, setSubmitKey] = useState(0)
+  const nextRef = useRef<NextStep | null>(null)
+  const pendingRef = useRef<PendingAnswer | null>(recovered)
+  const submittingRef = useRef(false)
+  const mic = useMic()
+
+  // Load this attempt's assessor lines in the background so each one starts instantly.
+  useEffect(() => {
+    prefetchSpeech([
+      ...questions.flatMap((q) => [q.text, q.followUpText ?? '']),
+      ...script.nextQuestion,
+      script.closing,
+    ])
+  }, [questions, script])
+  const recorder = useRecorder(mic.stream)
+  const online = useOnline()
   // Word-by-word caption state (D22): null = fully shown, -1 = not started.
   const [word, setWord] = useState<number | null>(-1)
   const [preface, setPreface] = useState<string | null>(null)
   const elapsed = useElapsed()
   const scrollRef = useRef<HTMLDivElement>(null)
   const completeRef = useRef(onComplete)
-  const flagsRef = useRef(flags)
   useEffect(() => {
     completeRef.current = onComplete
-    flagsRef.current = flags
   })
 
   const q = questions[qIndex]
-  const currentText = isFollowUp && q.followUp ? q.followUp.text : q.text
+  const currentText = isFollowUp ? (followUps[qIndex] ?? '') : q.text
   const displayText = phase === 'closing' ? closingLine : currentText
   const turnKey = `${qIndex}-${isFollowUp ? 'f' : 'm'}`
-  const remaining = assessment.totalMinutes * 60 - elapsed
+  const remaining = assessment.totalMinutes * 60 - session.elapsedSeconds - elapsed
 
-  const present = (qi: number, followUp: boolean, prefaceLine?: string) => {
+  const present = (qi: number, followUp: boolean, prefaceLine?: string, followUpText?: string) => {
     const nq = questions[qi]
-    const text = followUp && nq.followUp ? nq.followUp.text : nq.text
+    const text = followUp ? (followUpText ?? followUps[qi] ?? '') : nq.text
+    if (followUp && followUpText) setFollowUps((f) => ({ ...f, [qi]: followUpText }))
     setQIndex(qi)
     setIsFollowUp(followUp)
     setReplaysLeft(assessment.replaysPerQuestion)
+    setAnswerLimit(null)
     setWord(-1)
     setTurns((t) => [
       ...t,
@@ -97,13 +247,13 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
       setPreface(null)
       setWord(null)
       if (phase === 'speaking') setPhase('thinking')
-      else completeRef.current(Object.values(flagsRef.current).filter(Boolean).length)
+      else completeRef.current(session.id)
     })()
     return () => {
       cancelled = true
       cancelSpeech()
     }
-  }, [phase, queue, displayText])
+  }, [phase, queue, displayText, session.id])
 
   useEffect(() => {
     if (!replaying) return
@@ -120,25 +270,47 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
     }
   }, [replaying, currentText])
 
-  // Mock transcription (Phase 2: OpenAI transcription via Django).
+  // Save the answer on the server, which returns the transcript and the next step.
+  // (Transcription and the follow-up decision are still mocked on the server; OpenAI arrives in Step 3.)
   useEffect(() => {
     if (phase !== 'transcribing') return
-    const id = setTimeout(() => {
-      const text = isFollowUp && q.followUp ? q.followUp.mockAnswer : q.mockAnswer
-      setTurns((t) => [...t, { id: `a-${turnKey}`, role: 'learner', text, turnKey }])
-      setPhase('considering')
-    }, 1500)
-    return () => clearTimeout(id)
-  }, [phase, isFollowUp, q, turnKey])
+    const pending = pendingRef.current
+    if (!pending) return
+    let cancelled = false
+    Promise.all([uploadWithRetry(pending), new Promise((r) => setTimeout(r, 900))])
+      .then(([res]) => {
+        pendingStore.remove(pending.clientId)
+        if (cancelled) return
+        pendingRef.current = null
+        nextRef.current = res.next
+        setFlags((f) => ({ ...f, [res.answer.id]: res.answer.flagged }))
+        setTurns((t) => [
+          ...t,
+          {
+            id: `a-${res.answer.id}`,
+            role: 'learner',
+            text: res.answer.transcript,
+            answerId: res.answer.id,
+            interrupted: res.answer.interrupted,
+          },
+        ])
+        setPhase('considering')
+      })
+      .catch((e: Error) => !cancelled && setSaveError(e.message))
+    return () => {
+      cancelled = true
+    }
+  }, [phase, submitKey])
 
-  // Mock follow-up decision (plan.md §6.1). Phase 3: fast model checks must-have key points.
+  // Follow-up, next question or end, as decided by the server (plan.md §6.1).
   useEffect(() => {
     if (phase !== 'considering') return
     const id = setTimeout(() => {
-      if (!isFollowUp && q.followUp) {
-        present(qIndex, true)
-      } else if (qIndex < questions.length - 1) {
-        present(qIndex + 1, false, `Thank you. Let’s move on to question ${ordinal[qIndex + 1]}.`)
+      const next = nextRef.current
+      if (next?.type === 'follow_up') {
+        present(next.index, true, undefined, next.text)
+      } else if (next?.type === 'question') {
+        present(next.index, false, script.nextQuestion[next.index])
       } else {
         setTurns((t) => [...t, { id: 'closing', role: 'note', text: closingLine }])
         setWord(-1)
@@ -147,7 +319,7 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
       }
     }, 1800)
     return () => clearTimeout(id)
-  }, [phase, isFollowUp, q, qIndex])
+  }, [phase])
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
@@ -156,11 +328,42 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
   const startRecording = () => {
     setReplaying(false)
     cancelSpeech()
+    recorder.start()
     setPhase('recording')
+    // The server records the start time. If this answer was already started (the page was refreshed
+    // mid-answer), it marks the answer as interrupted and returns only the time that is left.
+    const notify = (retries: number): Promise<void> =>
+      api
+        .recordingStarted(session.id, qIndex, isFollowUp)
+        .then((r) => {
+          if (r.interrupted) setAnswerLimit(r.remainingSeconds)
+        })
+        .catch(() => (retries > 0 ? new Promise((ok) => setTimeout(ok, 1500)).then(() => notify(retries - 1)) : undefined))
+    notify(2)
   }
-  const submit = () => {
+  // Stop recording, keep the recording on this device first, then upload it.
+  const submit = async () => {
+    if (submittingRef.current) return
+    submittingRef.current = true
     setConfirmOpen(false)
-    setPhase('transcribing')
+    try {
+      const rec = await recorder.stop()
+      const pending: PendingAnswer = {
+        clientId: newClientId(),
+        sessionId: session.id,
+        index: qIndex,
+        isFollowUp,
+        blob: rec?.blob ?? null,
+        mimeType: rec?.mimeType ?? '',
+        durationMs: rec?.durationMs ?? 0,
+        createdAt: Date.now(),
+      }
+      await pendingStore.save(pending)
+      pendingRef.current = pending
+      setPhase('transcribing')
+    } finally {
+      submittingRef.current = false
+    }
   }
 
   // Space starts and finishes an answer (unless a button has focus, which handles Space itself).
@@ -226,6 +429,16 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
         </div>
       </header>
 
+      {!online && (
+        <p role="status" className="bg-gold-500 px-8 py-2 text-center text-sm font-medium text-navy-950">
+          You’re offline. Keep going: your answer is saved on this device and will upload when you’re back online.
+        </p>
+      )}
+      {mic.status !== 'granted' && (
+        <p className="bg-white/5 px-8 py-1.5 text-center text-xs text-navy-200">
+          Prototype mode: no microphone access, so answers are submitted without a recording.
+        </p>
+      )}
       <main className="grid min-h-0 flex-1 grid-cols-[1.35fr_1fr]">
         <section className="relative flex flex-col items-center justify-center overflow-hidden px-12 py-6">
           <div
@@ -297,22 +510,34 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
                       </p>
                     </div>
                   )}
-                  {t.role === 'learner' && t.turnKey && (
+                  {t.role === 'learner' && t.answerId !== undefined && (
                     <div className="ml-auto max-w-[92%]">
-                      <p className="mb-1.5 text-right text-xs font-medium text-gold-300">You · transcribed</p>
+                      <p className="mb-1.5 text-right text-xs font-medium text-gold-300">
+                        You · transcribed{t.interrupted && ' · interrupted, noted for your educator'}
+                      </p>
                       <p className="rounded-2xl rounded-tr-md bg-gold-400/10 px-4 py-3 text-[15px] leading-relaxed text-white ring-1 ring-gold-400/30">
-                        {t.text}
+                        {t.text || (
+                          <span className="text-navy-200 italic">
+                            We couldn’t write this answer down automatically. Your recording is saved and an educator
+                            will review it.
+                          </span>
+                        )}
                       </p>
                       <label className="mt-2 flex cursor-pointer items-center justify-end gap-2 text-xs text-navy-300 hover:text-navy-100">
                         <input
                           type="checkbox"
                           className="accent-gold-500"
-                          checked={!!flags[t.turnKey]}
-                          onChange={(e) => setFlags((f) => ({ ...f, [t.turnKey!]: e.target.checked }))}
+                          checked={!!flags[t.answerId]}
+                          onChange={(e) => {
+                            const id = t.answerId!
+                            const flagged = e.target.checked
+                            setFlags((f) => ({ ...f, [id]: flagged }))
+                            api.flagAnswer(id, flagged).catch(() => setFlags((f) => ({ ...f, [id]: !flagged })))
+                          }}
                         />
                         The transcript doesn’t match what I said
                       </label>
-                      {flags[t.turnKey] && (
+                      {flags[t.answerId] && (
                         <p className="mt-1 flex items-center justify-end gap-1 text-xs font-medium text-gold-300">
                           <FlagIcon className="size-3.5" /> Flagged. An educator will check it against your recording.
                         </p>
@@ -339,15 +564,36 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
       </main>
 
       <ControlBar
-        key={`${turnKey}-${phase}`}
+        key={`${turnKey}-${phase}-${answerLimit ?? 'full'}`}
         phase={phase}
         isFollowUp={isFollowUp}
+        assessment={assessment}
+        answerLimit={answerLimit}
         level={level}
         history={history}
         onStart={startRecording}
         onFinish={() => setConfirmOpen(true)}
         onTimeUp={submit}
       />
+
+      <Modal open={!!saveError} labelledBy="save-error-title">
+        <h2 id="save-error-title" className="font-serif text-2xl text-navy-900">
+          We couldn’t save your answer yet
+        </h2>
+        <p className="mt-3 leading-relaxed text-muted">
+          {saveError} Your place is kept, and trying again won’t count as a re-recording.
+        </p>
+        <div className="mt-7 flex justify-end">
+          <Button
+            onClick={() => {
+              setSaveError(null)
+              setSubmitKey((k) => k + 1)
+            }}
+          >
+            Try again
+          </Button>
+        </div>
+      </Modal>
 
       <Modal open={confirmOpen} labelledBy="confirm-title">
         <h2 id="confirm-title" className="font-serif text-2xl text-navy-900">
@@ -370,6 +616,8 @@ export function AssessmentRoom({ onComplete }: { onComplete: (flagged: number) =
 function ControlBar({
   phase,
   isFollowUp,
+  assessment,
+  answerLimit,
   level,
   history,
   onStart,
@@ -378,28 +626,42 @@ function ControlBar({
 }: {
   phase: Phase
   isFollowUp: boolean
+  assessment: AssessmentSettings
+  answerLimit: number | null
   level: number
   history: number[]
   onStart: () => void
   onFinish: () => void
   onTimeUp: () => void
 }) {
-  const answerTotal = isFollowUp ? assessment.followUpSeconds : assessment.answerSeconds
+  const answerTotal = answerLimit ?? (isFollowUp ? assessment.followUpSeconds : assessment.answerSeconds)
+  const continuing = answerLimit !== null
   const timed = phase === 'thinking' || phase === 'recording'
-  const total = phase === 'thinking' ? assessment.thinkingSeconds : answerTotal
+  // An interrupted answer gets a short moment to get ready rather than full thinking time.
+  const total = phase === 'thinking' ? (continuing ? Math.min(10, assessment.thinkingSeconds) : assessment.thinkingSeconds) : answerTotal
   const left = useCountdown(total, timed, phase === 'thinking' ? onStart : onTimeUp)
   const lowTime = phase === 'recording' && left <= 30
   const saved = phase === 'transcribing' || phase === 'considering'
 
   const label =
-    phase === 'thinking' ? 'Start answer' : phase === 'recording' ? 'Finish answer' : saved ? 'Answer saved' : 'Listen…'
+    phase === 'thinking'
+      ? continuing
+        ? 'Continue answer'
+        : 'Start answer'
+      : phase === 'recording'
+        ? 'Finish answer'
+        : saved
+          ? 'Answer saved'
+          : 'Listen…'
 
   return (
     <footer className="relative z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-6 border-t border-white/10 bg-navy-950/90 px-8 py-4 backdrop-blur">
       <div className="min-w-0">
         {phase === 'thinking' && (
           <div>
-            <p className="text-xs font-medium uppercase tracking-wider text-navy-300">Thinking time</p>
+            <p className="text-xs font-medium uppercase tracking-wider text-navy-300">
+              {continuing ? `Get ready · ${formatClock(answerTotal)} of answer time left` : 'Thinking time'}
+            </p>
             <p className="font-serif text-3xl tabular-nums text-white">{formatClock(left)}</p>
           </div>
         )}

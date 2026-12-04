@@ -3,15 +3,20 @@ import { motion } from 'motion/react'
 import { PageShell } from '../components/PageShell'
 import { Button, Card, Checkbox, Eyebrow } from '../components/ui'
 import { ClockIcon, ListIcon, MicIcon, ShieldIcon, SparkIcon } from '../components/icons'
-import { assessment } from '../data/mock'
+import { useAppData } from '../lib/appData'
 
-export function WelcomeScreen({ onContinue }: { onContinue: () => void }) {
+export function WelcomeScreen({
+  onContinue,
+}: {
+  onContinue: (agreement: { consent: boolean; integrity: boolean }) => void
+}) {
+  const { assessment } = useAppData()
   const [integrity, setIntegrity] = useState(false)
   const [consent, setConsent] = useState(false)
 
   const facts = [
     { icon: ListIcon, value: `${assessment.questionCount}`, label: 'questions' },
-    { icon: ClockIcon, value: '20–35', label: 'minutes' },
+    { icon: ClockIcon, value: `up to ${assessment.totalMinutes}`, label: 'minutes' },
     { icon: SparkIcon, value: `${assessment.thinkingSeconds}s`, label: 'thinking time' },
     { icon: MicIcon, value: `${assessment.answerSeconds / 60} min`, label: 'per answer' },
   ]
@@ -81,7 +86,7 @@ export function WelcomeScreen({ onContinue }: { onContinue: () => void }) {
               </Checkbox>
             </div>
             <div className="mt-auto pt-6">
-              <Button variant="gold" size="lg" className="w-full" disabled={!integrity || !consent} onClick={onContinue}>
+              <Button variant="gold" size="lg" className="w-full" disabled={!integrity || !consent} onClick={() => onContinue({ consent, integrity })}>
                 Continue to device check
               </Button>
             </div>

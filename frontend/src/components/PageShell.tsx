@@ -1,7 +1,6 @@
 import type { ReactNode } from 'react'
 import { Brand, ToneContext } from './ui'
 import { CheckIcon } from './icons'
-import { assessment } from '../data/mock'
 
 const steps = ['Sign in', 'Welcome', 'Device check', 'Meet assessor', 'Assessment', 'Results']
 
@@ -35,7 +34,7 @@ export function PageShell({
         <div className="flex items-center gap-4">
           <Brand onDark={dark} />
           <span className={`h-5 w-px ${dark ? 'bg-white/15' : 'bg-line'}`} />
-          <span className={`text-sm ${dark ? 'text-navy-200' : 'text-muted'}`}>{assessment.title}</span>
+          <span className={`text-sm ${dark ? 'text-navy-200' : 'text-muted'}`}>Oral Assessment</span>
         </div>
         <ol className="hidden items-center gap-2 lg:flex" aria-label="Progress">
           {steps.map((s, i) => (

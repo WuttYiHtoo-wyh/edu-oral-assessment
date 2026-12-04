@@ -28,6 +28,11 @@ Tags used: **[A#]** = assumption still to confirm; **[Q#]** = open question; **[
 | D13 | Branding | Learners see the **eduCLaaS** brand. (The company has since rebranded to CLaaS2SaaS, but you chose eduCLaaS for this platform.) | The page you shared has only the CLaaS2SaaS logo. Until an eduCLaaS logo file is supplied, the prototype uses an **"eduCLaaS" text wordmark** as a placeholder, with the navy `#193E6B` and gold `#B3A125` palette (§10.2). |
 | D14 | Tech stack | **React** frontend, **Django** backend, **OpenAI API**, **free hosting** | See §13 |
 | D21 | Design direction | **B. Immersive "exam studio"** (chosen after the Phase 1 prototype review; the flow was approved unchanged) | All seven screens run in a dark, distraction-free navy space with gold as the spotlight (later extended to every screen at the user's request, including results). The results PDF/printout stays light for readability (§10.2). |
+| D23 | Local database | **SQLite** while developing; free PostgreSQL (Neon or Supabase) when deployed | No database install needed now. Django makes the switch a settings change. |
+| D24 | Interrupted recordings | The server records when each answer's recording starts. If the page is refreshed or closed mid-answer, the learner continues **the same answer** with the time left. | Time keeps running while the page is closed (wall-clock), with at least **30 seconds** guaranteed. The learner gets a 10-second "get ready" instead of full thinking time. The answer is marked **interrupted**, shown to the learner, listed in the admin, and mentioned on the results page for educator review. The part recorded before the interruption is lost. |
+| D25 | OpenAI setup | Transcription: `gpt-4o-transcribe` (English, the question given as context). Assessor voice: `gpt-4o-mini-tts`, voice "marin", with calm examiner instructions. | Each voice line is generated once and cached on the server (`generate_speech` pre-generates them). If OpenAI is unavailable, the browser voice is used and a failed transcription keeps the recording for educator review (admin "Retry transcription"). Every call is logged for cost reports (`ai_usage_report`). Models and voice can be changed in `.env`. Follow-up decisions became real in D26; marking remains mocked until Phase 4. |
+| D26 | AI follow-up decisions | After each main answer, `gpt-5.4-mini` (setting `OPENAI_FOLLOW_UP_MODEL`) checks the transcript against **each must-have point one by one**, with an evidence quote, and returns a structured decision (prompt `followup-v2`). | Any uncovered must-have point gives a follow-up, unless the answer is empty or off topic. The stored follow-up prompt is preferred; otherwise a neutral new question is written and voiced straight away. No usable transcript or an AI failure means no follow-up (the learner moves on). The decision, reason, missing points and evidence are stored in `SessionQuestion.follow_up_detail` for audit. Checked with `evaluate_follow_ups` on the calibration answers (`docs/test-answers.md`): 24/24 correct on 2026-12-04. |
+| D27 | AI marking | `gpt-5.4` (setting `OPENAI_MARKING_MODEL`, prompt `marking-v2`) marks each answer twice in parallel. Each criterion gets a score for the main answer alone and with the follow-up, and the higher counts. | Final score = the average of the two runs (half points possible). If they differ by more than 1 band, a third run decides (median) and the answer is flagged **Educator review**. Every score needs an exact quote from the transcript; a run that fails this check is repeated once, then flagged. Answers are also flagged for transcript problems, interruptions, learner flags or instructions to the marker. Learner feedback comes from the run closest to the final scores, followed by an overall summary. Every run is stored in `QuestionMark.audit`. If OpenAI fails, marking returns 503 and the learner retries; answers are never lost, and only one marking job runs per session. Measured on 2026-12-04: about 41 s per learner (5 questions + summary), about 18k tokens. Calibration with `evaluate_marking`: 30/32 in the expected ranges, ordered strong > partial > weak for every question. |
 | D22 | Design update scope | (1) living, fluid assessor shape; (2) word-by-word captions; (3) morphing record button with a circular timer ring | Not included for now: larger question card, collapsible conversation panel, fullscreen focus mode, results upgrades, assessor name label |
 | D20 | Data protection | **Use a sample setup for now**, to be adjusted later | Development assumes **Singapore / PDPA** with the sample retention periods in §12. Only **sample (fake) learner data** is used until the real countries and DPO review are confirmed. |
 | D19 | Grade bands | **Use the placeholders for now**: Distinction 85–100, Merit 70–84, Pass 50–69, Fail 0–49 | Stored as settings so official bands can replace them later without code changes (§7.2) |
@@ -496,9 +501,9 @@ Free tiers change often, so check current limits before choosing.
 |---|---|---|
 | **0. Decisions** ✓ | Decisions D1–D20 made; approve this plan | Plan approved |
 | **1. Clickable prototype** ✓ (approved 2026-12-04) | All 7 learner screens in React with mocked AI and audio, in eduCLaaS style. Code in `frontend/`. | You approve the look and flow |
-| **2. Voice pipeline** | Django API, recording, upload, OpenAI transcription, cached TTS, cost measurement | Reliable in target browsers; no lost audio |
-| **3. Question bank & assessor** | Bank and blueprint in the Django admin, random draw, follow-up logic, resume | A full spoken assessment runs end to end |
-| **4. Rubric marking & results** | Double marking, structured output, results screen, PDF, flags | AI marks agree closely with human marks on a calibration set |
+| **2. Voice pipeline** (Step 0 git ✓, Step 1 backend foundation ✓, Step 2 real recording ✓, Step 3 OpenAI transcription and voice ✓; voice and transcripts accepted by the user 2026-12-04) ✓ | Django API, recording, upload, OpenAI transcription, cached TTS, cost measurement | Reliable in target browsers; no lost audio |
+| **3. Question bank & assessor** (Step 1 AI follow-up decisions ✓) | Bank and blueprint in the Django admin, random draw, follow-up logic, resume | A full spoken assessment runs end to end |
+| **4. Rubric marking & results** (Step 1 AI double marking and real results ✓) | Double marking, structured output, results screen, PDF, flags | AI marks agree closely with human marks on a calibration set |
 | **5. Integrity & hardening** | Integrity logging, error recovery, accessibility, data retention jobs (the working typed mode is moved to after the pilot) | Accessibility and failure tests pass |
 | **6. Educator review** | Review flagged answers, adjust marks, finalise results | Educators can moderate without developer help |
 | **7. Microsoft login & multiple learners** | Sign in with an EduCLaaS Microsoft account, learner enrolment, replace the single test learner | Enrolled EduCLaaS accounts can sign in; others are refused |
@@ -522,6 +527,14 @@ Phases 1–6 run with **one test learner** (D15).
 | Data protection compliance | High | §12, DPO review |
 
 ---
+
+## 15a. Known gaps (found during Phase 2)
+
+| Gap | Effect | Proposed fix |
+|---|---|---|
+| ~~A page refresh **during** recording loses that recording, and the learner can record the same answer again after resuming.~~ | **Fixed (D24).** | — |
+| A page refresh during **thinking time** (before recording starts) gives the learner a fresh 30 seconds on the same question. | Minor: extra thinking time only. | Optional: also record when the question was shown and continue the thinking countdown on resume. |
+| Recordings are kept on the server indefinitely. | Retention target in §12 not met yet. | Automatic deletion job after results are final plus the appeal window (Phase 5). |
 
 ## 16. Deferred Questions
 

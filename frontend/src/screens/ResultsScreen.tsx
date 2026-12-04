@@ -1,21 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { PageShell } from '../components/PageShell'
 import { Button, Card, Chip, Eyebrow, Modal } from '../components/ui'
 import { ChevronIcon, DownloadIcon, FlagIcon, ShieldIcon } from '../components/icons'
-import {
-  assessment,
-  criteria,
-  improvements,
-  learner,
-  nextSteps,
-  questions,
-  resultSummary,
-  strengths,
-} from '../data/mock'
-import { criterionAverages, gradeFor, overallPercent, questionPercent } from '../lib/scoring'
+import { StatusScreen } from '../components/StatusScreen'
+import { api, type ResultData } from '../lib/api'
+import { useAppData } from '../lib/appData'
 
-function ScoreRing({ percent }: { percent: number }) {
+function ScoreRing({ percent, grade }: { percent: number; grade: string }) {
   const r = 78
   const c = 2 * Math.PI * r
   return (
@@ -39,19 +31,50 @@ function ScoreRing({ percent }: { percent: number }) {
       <div className="absolute inset-0 grid place-items-center text-center">
         <div>
           <p className="font-serif text-5xl text-white">{Math.round(percent)}%</p>
-          <p className="text-sm font-medium text-gold-300">{gradeFor(percent)}</p>
+          <p className="text-sm font-medium text-gold-300">{grade}</p>
         </div>
       </div>
     </div>
   )
 }
 
-export function ResultsScreen({ flagged }: { flagged: number }) {
-  const [open, setOpen] = useState<string | null>(questions[0].id)
+/** Loads the result (unless it was just returned by marking), then shows it. */
+export function ResultsScreen({ sessionId, initial }: { sessionId: number | null; initial: ResultData | null }) {
+  const [result, setResult] = useState<ResultData | null>(initial)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (result || sessionId === null) return
+    let cancelled = false
+    api
+      .result(sessionId)
+      .then((r) => !cancelled && setResult(r))
+      .catch((e: Error) => !cancelled && setError(e.message))
+    return () => {
+      cancelled = true
+    }
+  }, [result, sessionId])
+
+  if (sessionId === null)
+    return <StatusScreen step={5} error title="No results yet" message="Complete the assessment to see your results." />
+  if (error) return <StatusScreen step={5} error title="We couldn’t load your results" message={error} />
+  if (!result) return <StatusScreen step={5} title="Loading your results…" />
+  return <ResultsView result={result} />
+}
+
+function ResultsView({ result }: { result: ResultData }) {
+  const { learner, assessment, criteria } = useAppData()
+  const questions = result.questions
+  const [open, setOpen] = useState<string | null>(questions[0]?.code ?? null)
   const [queryOpen, setQueryOpen] = useState(false)
   const [querySent, setQuerySent] = useState(false)
-  const overall = overallPercent()
-  const avgs = criterionAverages()
+  const overall = result.overallPercent
+  const flagged = result.flaggedCount
+  const interrupted = result.interruptedCount
+  const review = result.reviewCount
+  const avgs = Object.fromEntries(
+    criteria.map((c) => [c.id, questions.reduce((sum, q) => sum + (q.scores[c.id] ?? 0), 0) / (questions.length || 1)]),
+  )
 
   return (
     <PageShell step={5} tone="dark">
@@ -65,18 +88,18 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
             </p>
           </div>
           <Chip tone="gold">
-            <ShieldIcon className="size-3.5" /> Provisional result
+            <ShieldIcon className="size-3.5" /> {result.status === 'final' ? 'Final result' : 'Provisional result'}
           </Chip>
         </div>
 
         <div className="mt-8 grid gap-6 lg:grid-cols-[auto_1fr]">
           <Card className="flex flex-col items-center justify-center px-12">
-            <ScoreRing percent={overall} />
+            <ScoreRing percent={overall} grade={result.grade} />
             <p className="mt-4 text-xs text-navy-200">Overall · weighted rubric score</p>
           </Card>
           <Card>
             <h2 className="font-serif text-xl text-white">Summary</h2>
-            <p className="mt-2 leading-relaxed text-navy-200">{resultSummary}</p>
+            <p className="mt-2 leading-relaxed text-navy-200">{result.summary}</p>
             <div className="mt-6 space-y-4">
               {criteria.map((c, i) => (
                 <div key={c.id}>
@@ -100,6 +123,20 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
           </Card>
         </div>
 
+        {review > 0 && (
+          <p className="mt-6 flex items-center gap-2 rounded-2xl bg-gold-400/10 px-5 py-4 text-sm text-white ring-1 ring-gold-400/30">
+            <FlagIcon className="size-4 text-gold-300" />
+            {review} answer{review > 1 ? 's are' : ' is'} marked “Educator review”. To keep marking fair, an educator
+            will check {review > 1 ? 'them' : 'it'} and may adjust the mark before your result is final.
+          </p>
+        )}
+        {interrupted > 0 && (
+          <p className="mt-6 flex items-center gap-2 rounded-2xl bg-gold-400/10 px-5 py-4 text-sm text-white ring-1 ring-gold-400/30">
+            <FlagIcon className="size-4 text-gold-300" />
+            {interrupted} answer{interrupted > 1 ? 's were' : ' was'} interrupted during recording. An educator will
+            review {interrupted > 1 ? 'them' : 'it'} before your result is final.
+          </p>
+        )}
         {flagged > 0 && (
           <p className="mt-6 flex items-center gap-2 rounded-2xl bg-gold-400/10 px-5 py-4 text-sm text-white ring-1 ring-gold-400/30">
             <FlagIcon className="size-4 text-gold-300" />
@@ -110,9 +147,9 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
 
         <div className="mt-6 grid gap-6 md:grid-cols-3">
           {[
-            { title: 'Strengths', items: strengths, dot: 'bg-white/70' },
-            { title: 'Areas to improve', items: improvements, dot: 'bg-gold-500' },
-            { title: 'Next steps', items: nextSteps, dot: 'bg-navy-300' },
+            { title: 'Strengths', items: result.strengths, dot: 'bg-white/70' },
+            { title: 'Areas to improve', items: result.improvements, dot: 'bg-gold-500' },
+            { title: 'Next steps', items: result.nextSteps, dot: 'bg-navy-300' },
           ].map((b) => (
             <Card key={b.title} className="p-6">
               <h3 className="font-serif text-lg text-white">{b.title}</h3>
@@ -131,12 +168,12 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
         <h2 className="mt-12 font-serif text-2xl text-white">Question by question</h2>
         <div className="mt-4 space-y-3">
           {questions.map((q, i) => {
-            const pct = questionPercent(q.scores)
-            const isOpen = open === q.id
+            const pct = q.percent
+            const isOpen = open === q.code
             return (
-              <div key={q.id} className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/10">
+              <div key={q.code} className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/10">
                 <button
-                  onClick={() => setOpen(isOpen ? null : q.id)}
+                  onClick={() => setOpen(isOpen ? null : q.code)}
                   aria-expanded={isOpen}
                   className="flex w-full items-center gap-5 px-6 py-5 text-left transition hover:bg-white/[0.03]"
                 >
@@ -149,6 +186,11 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
                     </span>
                     <span className="block truncate font-medium text-white">{q.text}</span>
                   </span>
+                  {q.needsReview && (
+                    <span className="shrink-0 rounded-full bg-gold-400/15 px-2.5 py-1 text-xs font-medium text-gold-300 ring-1 ring-gold-400/30">
+                      Educator review
+                    </span>
+                  )}
                   <span className="font-serif text-xl tabular-nums text-white">{Math.round(pct)}%</span>
                   <ChevronIcon className={`size-5 text-navy-200 transition ${isOpen ? 'rotate-180' : ''}`} />
                 </button>
@@ -164,19 +206,21 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
                         <div className="space-y-4">
                           <div>
                             <p className="text-xs font-medium uppercase tracking-wider text-navy-200">Your answer</p>
-                            <p className="mt-1.5 text-sm leading-relaxed text-white">“{q.mockAnswer}”</p>
+                            <p className="mt-1.5 text-sm leading-relaxed text-white">
+                              {q.answer ? `“${q.answer}”` : <span className="italic text-navy-200">No answer captured.</span>}
+                            </p>
                           </div>
                           {q.followUp && (
                             <div className="border-l-2 border-gold-300 pl-4">
                               <p className="text-xs font-medium uppercase tracking-wider text-gold-300">Follow-up</p>
                               <p className="mt-1 text-sm italic text-navy-200">{q.followUp.text}</p>
-                              <p className="mt-1.5 text-sm leading-relaxed text-white">“{q.followUp.mockAnswer}”</p>
+                              <p className="mt-1.5 text-sm leading-relaxed text-white">“{q.followUp.answer}”</p>
                             </div>
                           )}
                           <div className="grid gap-3 sm:grid-cols-2">
                             <div className="rounded-xl bg-white/[0.05] p-4 ring-1 ring-white/10">
                               <p className="text-xs font-semibold text-navy-100">What was good</p>
-                              <p className="mt-1 text-sm leading-relaxed text-white">{q.good}</p>
+                              <p className="mt-1 text-sm leading-relaxed text-white">{q.good || '—'}</p>
                             </div>
                             <div className="rounded-xl bg-gold-400/10 p-4">
                               <p className="text-xs font-semibold text-gold-300">What was missing</p>
@@ -192,7 +236,13 @@ export function ResultsScreen({ flagged }: { flagged: number }) {
                                 {[1, 2, 3, 4].map((n) => (
                                   <span
                                     key={n}
-                                    className={`h-2 w-5 rounded-full ${n <= q.scores[c.id] ? 'bg-gold-400' : 'bg-white/10'}`}
+                                    className={`h-2 w-5 rounded-full ${
+                                      n <= q.scores[c.id]
+                                        ? 'bg-gold-400'
+                                        : n - 0.5 <= q.scores[c.id]
+                                          ? 'bg-gradient-to-r from-gold-400 from-50% to-white/10 to-50%'
+                                          : 'bg-white/10'
+                                    }`}
                                   />
                                 ))}
                               </span>

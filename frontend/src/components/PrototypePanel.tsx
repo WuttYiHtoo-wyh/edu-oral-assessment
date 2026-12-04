@@ -20,12 +20,15 @@ export function PrototypePanel({
   screen,
   onJump,
   onError,
+  onReset,
 }: {
   screen: Screen
   onJump: (s: Screen) => void
   onError: (k: ErrorKind) => void
+  onReset: () => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
+  const [resetting, setResetting] = useState(false)
   const voiceOn = useVoiceOn()
 
   return (
@@ -70,7 +73,22 @@ export function PrototypePanel({
                 </button>
               ))}
             </div>
-            <label className="mt-4 flex cursor-pointer items-center justify-between rounded-lg px-3 py-1.5 text-navy-200 hover:bg-white/10">
+            <p className="mt-4 text-[11px] font-semibold uppercase tracking-widest text-gold-300">Testing</p>
+            <button
+              disabled={resetting}
+              onClick={async () => {
+                setResetting(true)
+                try {
+                  await onReset()
+                } finally {
+                  setResetting(false)
+                }
+              }}
+              className="mt-2 w-full rounded-lg px-3 py-1.5 text-left text-navy-200 transition hover:bg-white/10 disabled:opacity-50"
+            >
+              {resetting ? 'Resetting…' : 'Reset attempt (start over)'}
+            </button>
+            <label className="mt-2 flex cursor-pointer items-center justify-between rounded-lg px-3 py-1.5 text-navy-200 hover:bg-white/10">
               Assessor voice
               <input type="checkbox" checked={voiceOn} onChange={(e) => setVoiceOn(e.target.checked)} />
             </label>
@@ -82,7 +100,7 @@ export function PrototypePanel({
         aria-expanded={open}
         className="rounded-full bg-navy-950/90 px-4 py-2 font-medium text-white shadow-lg ring-1 ring-white/10 backdrop-blur transition hover:bg-navy-900"
       >
-        {open ? 'Close' : 'Prototype'}
+        {open ? 'Close' : 'Test tools'}
       </button>
     </div>
   )

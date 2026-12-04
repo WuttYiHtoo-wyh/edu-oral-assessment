@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
 import { AssessorOrb } from '../components/AssessorOrb'
 import { PageShell } from '../components/PageShell'
+import { StatusScreen } from '../components/StatusScreen'
 import { CheckIcon } from '../components/icons'
+import { api, type ResultData } from '../lib/api'
 
 const stages = [
   'Answers saved securely',
@@ -10,17 +12,56 @@ const stages = [
   'Preparing your feedback',
 ]
 
-export function MarkingScreen({ onDone }: { onDone: () => void }) {
+/** Asks the server to mark the session while showing stage-by-stage progress. */
+export function MarkingScreen({ sessionId, onDone }: { sessionId: number | null; onDone: (r: ResultData) => void }) {
   const [done, setDone] = useState(0)
+  const [result, setResult] = useState<ResultData | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const doneRef = useRef(onDone)
+  useEffect(() => {
+    doneRef.current = onDone
+  })
 
   useEffect(() => {
+    if (sessionId === null) return
+    let cancelled = false
+    api
+      .complete(sessionId)
+      .then((r) => !cancelled && setResult(r))
+      .catch((e: Error) => !cancelled && setError(e.message))
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, attempt])
+
+  // Stages advance on a timer, but the last one waits for the real result.
+  useEffect(() => {
     if (done >= stages.length) {
-      const id = setTimeout(onDone, 700)
+      if (!result) return
+      const id = setTimeout(() => doneRef.current(result), 700)
       return () => clearTimeout(id)
     }
+    if (done === stages.length - 1 && !result) return
     const id = setTimeout(() => setDone((d) => d + 1), done === 0 ? 900 : 1900)
     return () => clearTimeout(id)
-  }, [done, onDone])
+  }, [done, result])
+
+  if (sessionId === null)
+    return <StatusScreen step={4} error title="Nothing to mark yet" message="Complete the assessment first." />
+  if (error)
+    return (
+      <StatusScreen
+        step={4}
+        error
+        title="Marking is taking longer than expected"
+        message={`${error} Your answers are saved, so nothing is lost.`}
+        onRetry={() => {
+          setError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
 
   return (
     <PageShell step={4} tone="dark">

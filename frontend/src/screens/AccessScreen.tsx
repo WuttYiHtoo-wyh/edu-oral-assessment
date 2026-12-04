@@ -1,9 +1,18 @@
 import { PageShell } from '../components/PageShell'
 import { AssessorOrb } from '../components/AssessorOrb'
 import { Button, Card, Chip, Eyebrow } from '../components/ui'
-import { assessment, learner } from '../data/mock'
+import { useAppData } from '../lib/appData'
 
-export function AccessScreen({ onContinue }: { onContinue: () => void }) {
+export function AccessScreen({
+  onContinue,
+  onResume,
+  onViewResults,
+}: {
+  onContinue: () => void
+  onResume: () => void
+  onViewResults: () => void
+}) {
+  const { learner, assessment, session } = useAppData()
   const rows = [
     ['Name', learner.name],
     ['Learner ID', learner.id],
@@ -33,7 +42,15 @@ export function AccessScreen({ onContinue }: { onContinue: () => void }) {
         <Card>
           <div className="flex items-center justify-between">
             <h2 className="font-serif text-2xl text-white">Confirm your details</h2>
-            <Chip tone="gold">Open now</Chip>
+            <Chip tone="gold">
+              {session?.status === 'completed'
+                ? 'Completed'
+                : session?.status === 'in_progress'
+                  ? 'In progress'
+                  : assessment.isOpen
+                    ? 'Open now'
+                    : 'Closed'}
+            </Chip>
           </div>
           <dl className="mt-6 divide-y divide-white/10">
             {rows.map(([k, v]) => (
@@ -43,9 +60,30 @@ export function AccessScreen({ onContinue }: { onContinue: () => void }) {
               </div>
             ))}
           </dl>
-          <Button variant="gold" size="lg" className="mt-8 w-full" onClick={onContinue}>
-            This is me, continue
-          </Button>
+          {session?.status === 'completed' ? (
+            <>
+              <p className="mt-6 text-sm leading-relaxed text-navy-200">
+                You have already completed this assessment. Each learner has one attempt.
+              </p>
+              <Button variant="gold" size="lg" className="mt-4 w-full" onClick={onViewResults}>
+                View your results
+              </Button>
+            </>
+          ) : session?.status === 'in_progress' ? (
+            <>
+              <p className="mt-6 text-sm leading-relaxed text-navy-200">
+                Your assessment was interrupted. Your answers so far are saved. You’ll continue from where you
+                stopped.
+              </p>
+              <Button variant="gold" size="lg" className="mt-4 w-full" onClick={onResume}>
+                This is me, resume assessment
+              </Button>
+            </>
+          ) : (
+            <Button variant="gold" size="lg" className="mt-8 w-full" onClick={onContinue} disabled={!assessment.isOpen}>
+              This is me, continue
+            </Button>
+          )}
           <p className="mt-4 text-center text-xs text-navy-200">
             Not you? Contact your programme coordinator.
           </p>

@@ -7,6 +7,7 @@ import { CheckIcon, MicIcon, SpeakerIcon, WifiIcon, AlertIcon } from '../compone
 import { useLevel, useMic } from '../lib/mic'
 import { useOnline } from '../lib/hooks'
 import { speak } from '../lib/speech'
+import { useAppData } from '../lib/appData'
 
 type StepStatus = 'pending' | 'active' | 'done' | 'error'
 
@@ -102,9 +103,10 @@ export function DeviceCheckScreen({ onContinue }: { onContinue: () => void }) {
     a.play().catch(() => setRec('ready'))
   }
 
+  const { script } = useAppData()
   const testSpeaker = async () => {
     setSpeaker('playing')
-    await speak('Hello. If you can hear me clearly, your speakers are working.')
+    await speak(script.speakerTest)
     setSpeaker('played')
   }
 

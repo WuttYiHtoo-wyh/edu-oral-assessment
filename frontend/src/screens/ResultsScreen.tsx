@@ -39,7 +39,15 @@ function ScoreRing({ percent, grade }: { percent: number; grade: string }) {
 }
 
 /** Loads the result (unless it was just returned by marking), then shows it. */
-export function ResultsScreen({ sessionId, initial }: { sessionId: number | null; initial: ResultData | null }) {
+export function ResultsScreen({
+  sessionId,
+  initial,
+  onNewDemoAttempt,
+}: {
+  sessionId: number | null
+  initial: ResultData | null
+  onNewDemoAttempt: () => void
+}) {
   const [result, setResult] = useState<ResultData | null>(initial)
   const [error, setError] = useState<string | null>(null)
 
@@ -59,11 +67,11 @@ export function ResultsScreen({ sessionId, initial }: { sessionId: number | null
     return <StatusScreen step={5} error title="No results yet" message="Complete the assessment to see your results." />
   if (error) return <StatusScreen step={5} error title="We couldn’t load your results" message={error} />
   if (!result) return <StatusScreen step={5} title="Loading your results…" />
-  return <ResultsView result={result} />
+  return <ResultsView result={result} onNewDemoAttempt={onNewDemoAttempt} />
 }
 
-function ResultsView({ result }: { result: ResultData }) {
-  const { learner, assessment, criteria } = useAppData()
+function ResultsView({ result, onNewDemoAttempt }: { result: ResultData; onNewDemoAttempt: () => void }) {
+  const { learner, assessment, criteria, demoSignin } = useAppData()
   const questions = result.questions
   const [open, setOpen] = useState<string | null>(questions[0]?.code ?? null)
   const [queryOpen, setQueryOpen] = useState(false)
@@ -267,6 +275,11 @@ function ResultsView({ result }: { result: ResultData }) {
             <Button variant="onDark" onClick={() => setQueryOpen(true)} disabled={querySent}>
               {querySent ? 'Query sent' : 'Query this result'}
             </Button>
+            {demoSignin && (
+              <Button variant="onDark" onClick={onNewDemoAttempt}>
+                Start a new demo attempt
+              </Button>
+            )}
             <Button variant="gold" onClick={() => window.print()}>
               <DownloadIcon className="size-4" /> Download PDF
             </Button>

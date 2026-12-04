@@ -7,16 +7,18 @@ export function AccessScreen({
   onContinue,
   onResume,
   onViewResults,
+  onSwitchPerson,
 }: {
   onContinue: () => void
   onResume: () => void
   onViewResults: () => void
+  onSwitchPerson: () => void
 }) {
-  const { learner, assessment, session } = useAppData()
+  const { learner, assessment, session, demoSignin } = useAppData()
   const rows = [
     ['Name', learner.name],
     ['Learner ID', learner.id],
-    ['Email', learner.email],
+    ...(learner.email ? [['Email', learner.email]] : []),
     ['Assessment', `${assessment.code} · ${assessment.type}`],
   ]
   return (
@@ -84,12 +86,20 @@ export function AccessScreen({
               This is me, continue
             </Button>
           )}
-          <p className="mt-4 text-center text-xs text-navy-200">
-            Not you? Contact your programme coordinator.
-          </p>
+          {demoSignin ? (
+            <p className="mt-4 text-center text-xs text-navy-200">
+              Not you?{' '}
+              <button onClick={onSwitchPerson} className="font-medium text-gold-300 underline-offset-4 hover:underline">
+                Sign in with a different name
+              </button>
+            </p>
+          ) : (
+            <p className="mt-4 text-center text-xs text-navy-200">Not you? Contact your programme coordinator.</p>
+          )}
           <p className="mt-6 rounded-xl bg-white/5 px-4 py-3 text-xs leading-relaxed text-navy-200 ring-1 ring-white/10">
-            <strong className="font-semibold text-white">Prototype:</strong> sample learner, no sign-in. Sign-in with your
-            eduCLaaS Microsoft account will be added later.
+            <strong className="font-semibold text-white">{demoSignin ? 'Demo' : 'Prototype'}:</strong>{' '}
+            {demoSignin ? 'guest sign-in with your name.' : 'sample learner, no sign-in.'} Sign-in with your eduCLaaS
+            Microsoft account will be added later.
           </p>
         </Card>
       </div>

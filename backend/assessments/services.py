@@ -45,29 +45,76 @@ def grade_for(percent: Decimal) -> str:
 # --- Question draw (D8, plan.md §7.3) ---------------------------------------
 
 
-def draw_questions(assessment) -> list[Question]:
-    """Random draw with at most one question per topic, so every learner gets a comparable exam."""
-    pool = list(assessment.questions.filter(is_active=True))
-    random.shuffle(pool)
-    chosen, topics = [], set()
+def _pick(pool, count, topics, distinct):
+    """Picks `count` questions from `pool`, preferring topics not used yet."""
+    chosen = []
     for q in pool:
-        if q.topic not in topics:
+        if len(chosen) == count:
+            break
+        if not distinct or q.topic not in topics:
             chosen.append(q)
             topics.add(q.topic)
-        if len(chosen) == assessment.question_count:
-            break
-    # Not enough distinct topics: top up from the rest of the bank.
-    for q in pool:
-        if len(chosen) == assessment.question_count:
+    for q in pool:  # not enough new topics: top up so the learner still gets a full exam
+        if len(chosen) == count:
             break
         if q not in chosen:
             chosen.append(q)
-    if len(chosen) < assessment.question_count:
-        raise FlowError(
-            f'The question bank has only {len(chosen)} active questions; {assessment.question_count} are needed.',
-            status=500,
-        )
     return chosen
+
+
+def draw_questions(assessment) -> list[Question]:
+    """Random draw following the assessment's draw rules (difficulty mix, distinct topics)."""
+    pool = list(assessment.questions.filter(is_active=True))
+    random.shuffle(pool)
+    problems = bank_problems(assessment, pool)
+    if problems:
+        raise FlowError('The question bank cannot fill this assessment: ' + ' '.join(problems), status=500)
+    topics: set[str] = set()
+    if not assessment.uses_difficulty_mix:
+        return _pick(pool, assessment.question_count, topics, assessment.distinct_topics)
+    chosen = []
+    # Hardest first: they are usually the scarcest, so they get first choice of topics.
+    for level, count in (('Hard', assessment.hard_count), ('Medium', assessment.medium_count), ('Easy', assessment.easy_count)):
+        chosen += _pick([q for q in pool if q.difficulty == level], count, topics, assessment.distinct_topics)
+    order = {'Easy': 0, 'Medium': 1, 'Hard': 2}
+    random.shuffle(chosen)
+    chosen.sort(key=lambda q: order[q.difficulty])  # easier questions first, to settle the learner in
+    return chosen
+
+
+def bank_problems(assessment, pool=None) -> list[str]:
+    """Plain-language reasons why the bank cannot fill the draw rules (empty = fine)."""
+    pool = list(pool if pool is not None else assessment.questions.filter(is_active=True))
+    problems = []
+    if assessment.uses_difficulty_mix:
+        total = assessment.easy_count + assessment.medium_count + assessment.hard_count
+        if total != assessment.question_count:
+            problems.append(
+                f'The difficulty mix adds up to {total} questions, but the assessment asks {assessment.question_count}.'
+            )
+        for level, count in (('Easy', assessment.easy_count), ('Medium', assessment.medium_count), ('Hard', assessment.hard_count)):
+            have = sum(q.difficulty == level for q in pool)
+            if have < count:
+                problems.append(f'You need {count - have} more active {level} question{"s" if count - have > 1 else ""} '
+                                f'({have} of {count}).')
+    elif len(pool) < assessment.question_count:
+        missing = assessment.question_count - len(pool)
+        problems.append(f'You need {missing} more active question{"s" if missing > 1 else ""} '
+                        f'({len(pool)} of {assessment.question_count}).')
+    return problems
+
+
+def bank_warnings(assessment) -> list[str]:
+    """Advice that does not block the draw."""
+    pool = list(assessment.questions.filter(is_active=True))
+    warnings = []
+    topics = {q.topic for q in pool}
+    if assessment.distinct_topics and len(topics) < assessment.question_count:
+        warnings.append(f'Only {len(topics)} different topics are active, so some learners will get two questions '
+                        f'on the same topic.')
+    if pool and len(pool) < assessment.question_count * 2:
+        warnings.append('A bank at least twice the number of questions asked gives learners more varied exams.')
+    return warnings
 
 
 @transaction.atomic

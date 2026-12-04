@@ -60,6 +60,16 @@ class Assessment(models.Model):
         default=False, help_text='Placeholder only for now (D7): the UI shows typing as "Coming soon".'
     )
 
+    # Draw rules (blueprint, D8, plan.md §7.3). All three 0 = any difficulty mix.
+    easy_count = models.PositiveSmallIntegerField(default=0)
+    medium_count = models.PositiveSmallIntegerField(default=0)
+    hard_count = models.PositiveSmallIntegerField(default=0)
+    distinct_topics = models.BooleanField(default=True, help_text='Every drawn question comes from a different topic.')
+
+    @property
+    def uses_difficulty_mix(self) -> bool:
+        return bool(self.easy_count or self.medium_count or self.hard_count)
+
     def __str__(self):
         return f'{self.code} · {self.module}'
 
@@ -96,7 +106,10 @@ class Question(models.Model):
 class Learner(models.Model):
     learner_id = models.CharField(max_length=40, unique=True)
     name = models.CharField(max_length=120)
-    email = models.EmailField()
+    email = models.EmailField(blank=True)
+    # Created by the demo guest sign-in (plan.md D31); deleted with "Delete all demo learners".
+    is_demo = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
 
     def __str__(self):
         return f'{self.name} ({self.learner_id})'

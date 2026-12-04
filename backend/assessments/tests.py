@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from .models import Answer, Criterion, Session, SessionQuestion
+from .models import Answer, Criterion, Question, Session, SessionQuestion
 from .services import question_percent
 
 
@@ -511,3 +511,149 @@ class PracticeTranscriptionTests(TestCase):
             res = APIClient().post('/api/practice/transcribe/', {'audio': audio}, format='multipart')
         self.assertEqual(res.data, {'transcript': 'This is what the learner really said.', 'mock': False})
         self.assertEqual(Answer.objects.count(), 0)
+
+
+@override_settings(ASSESSMENT_AI_MODE='mock', DEBUG=True, ASSESSMENT_BACKGROUND_VOICE=False)
+class EducatorQuestionBankTests(TestCase):
+    def setUp(self):
+        call_command('seed_demo', verbosity=0)
+        self.client = APIClient()
+
+    def new_question(self, **extra):
+        data = {'code': 'ml-100', 'subject': 'Machine Learning', 'topic': 'Ensembles', 'difficulty': 'Hard',
+                'text': 'What is a random forest and why does it reduce overfitting?',
+                'mustHavePoints': ['Many decision trees', 'Bootstrap samples and random features', 'Averaging reduces variance'],
+                'followUpPrompt': 'Why does averaging help?', **extra}
+        return self.client.post('/api/educator/questions/', data, format='json')
+
+    def test_create_list_edit_and_deactivate(self):
+        res = self.new_question()
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.data['code'], 'ML-100')
+        self.assertEqual(len(res.data['mustHavePoints']), 3)
+        qid = res.data['id']
+        self.assertEqual(len(self.client.get('/api/educator/questions/').data), 9)
+        res = self.client.patch(f'/api/educator/questions/{qid}/', {'isActive': False}, format='json')
+        self.assertFalse(res.data['isActive'])
+        self.assertEqual(self.client.delete(f'/api/educator/questions/{qid}/').status_code, 204)
+
+    def test_validation_errors_are_per_field(self):
+        res = self.new_question(code='ML-031', text='Short', mustHavePoints=[], difficulty='Impossible')
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(set(res.data['errors']), {'code', 'text', 'mustHavePoints', 'difficulty'})
+
+    def test_answered_question_cannot_be_deleted(self):
+        sid = self.client.post('/api/sessions/', {'consent': True, 'integrity': True}, format='json').data['id']
+        q = Session.objects.get(pk=sid).session_questions.first().question
+        self.assertEqual(self.client.delete(f'/api/educator/questions/{q.id}/').status_code, 409)
+
+    def test_draw_rules_and_bank_problems(self):
+        res = self.client.patch('/api/educator/assessment/', {'easyCount': 2, 'mediumCount': 2, 'hardCount': 2}, format='json')
+        self.assertEqual(res.status_code, 400)  # adds up to 6, not 5
+        res = self.client.patch('/api/educator/assessment/', {'easyCount': 1, 'mediumCount': 1, 'hardCount': 3}, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('You need 2 more active Hard questions (1 of 3).', res.data['bank']['problems'])
+        res = self.client.patch('/api/educator/assessment/', {'easyCount': 2, 'mediumCount': 2, 'hardCount': 1}, format='json')
+        self.assertEqual(res.data['bank']['problems'], [])
+        sid = self.client.post('/api/sessions/', {'consent': True, 'integrity': True}, format='json').data['id']
+        drawn = [sq.question.difficulty for sq in Session.objects.get(pk=sid).session_questions.order_by('order')]
+        self.assertEqual(drawn, ['Easy', 'Easy', 'Medium', 'Medium', 'Hard'])
+
+    def csv_upload(self, text, commit):
+        f = SimpleUploadedFile('bank.csv', text.encode('utf-8'), content_type='text/csv')
+        return self.client.post('/api/educator/import/', {'file': f, 'commit': 'true' if commit else 'false'}, format='multipart')
+
+    def test_import_preview_then_commit(self):
+        csv_text = ('code,subject,topic,difficulty,question,must_have_points,follow_up_prompt,active\n'
+                    'DA-020,Data Analysis,Visualisation,Easy,When would you use a bar chart?,Compares categories;Clear labels,,yes\n'
+                    'ML-031,Machine Learning,Model evaluation,Medium,What is overfitting and how do you detect and reduce it?,'
+                    'Learns noise;Validation set,,yes\n')
+        res = self.csv_upload(csv_text, commit=False)
+        self.assertEqual([r['action'] for r in res.data['rows']], ['create', 'update'])
+        self.assertEqual(res.data['saved'], 0)
+        self.assertFalse(Question.objects.filter(code='DA-020').exists())
+        res = self.csv_upload(csv_text, commit=True)
+        self.assertEqual(res.data['saved'], 2)
+        self.assertEqual(Question.objects.get(code='DA-020').must_have_points, 'Compares categories\nClear labels')
+
+    def test_import_with_errors_saves_nothing(self):
+        csv_text = ('code,question,must_have_points\n'
+                    'DA-021,When would you use a histogram?,Shows distribution\n'
+                    'DA-021,Duplicate code row here please,Something\n')
+        res = self.csv_upload(csv_text, commit=True)
+        self.assertEqual(res.data['errorCount'], 2)  # second row duplicates; both rows lack subject and topic
+        self.assertFalse(res.data['committed'])
+        self.assertFalse(Question.objects.filter(code='DA-021').exists())
+
+    def test_template_download(self):
+        res = self.client.get('/api/educator/import/template/')
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.content.startswith(b'PK'))  # xlsx is a zip file
+
+    @override_settings(DEBUG=False)
+    def test_refused_when_not_in_development(self):
+        self.assertEqual(self.client.get('/api/educator/questions/').status_code, 404)
+
+
+@override_settings(ASSESSMENT_AI_MODE='openai', OPENAI_API_KEY='sk-test', DEBUG=True, ASSESSMENT_MARKING_PARALLEL=False)
+class EducatorTryItTests(TestCase):
+    def test_try_runs_decision_and_marking_without_saving(self):
+        from .models import QuestionMark
+
+        call_command('seed_demo', verbosity=0)
+        fake = FakeOpenAI()
+        fake.decision.update(situation='missing_points', ask_follow_up=True, use_stored_prompt=True)
+        question = {'subject': 'ML', 'topic': 'Ensembles', 'difficulty': 'Hard',
+                    'text': 'What is a random forest and why does it work?', 'mustHavePoints': ['Many trees'],
+                    'followUpPrompt': 'Why does averaging help?'}
+        with mock.patch('assessments.ai._client', return_value=fake):
+            res = APIClient().post('/api/educator/try/', {'question': question, 'answer': 'This is what the learner really said.'},
+                                   format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['followUp']['text'], 'Why does averaging help?')
+        self.assertEqual(res.data['marks']['percent'], 75.0)
+        self.assertEqual(Question.objects.filter(code='TRY-IT').count(), 0)
+        self.assertEqual(QuestionMark.objects.count(), 0)
+
+
+@override_settings(ASSESSMENT_DEMO_SIGNIN=True, ASSESSMENT_AI_MODE='mock', DEBUG=True)
+class DemoSigninTests(TestCase):
+    def setUp(self):
+        call_command('seed_demo', verbosity=0)
+
+    def signin(self, name):
+        return APIClient().post('/api/demo/signin/', {'name': name}, format='json')
+
+    def as_learner(self, learner_id):
+        c = APIClient()
+        c.credentials(HTTP_X_DEMO_LEARNER=learner_id)
+        return c
+
+    def test_not_signed_in_until_a_name_is_given(self):
+        data = APIClient().get('/api/current/').data
+        self.assertIsNone(data['learner'])
+        self.assertTrue(data['demoSignin'])
+        self.assertEqual(APIClient().post('/api/sessions/', {'consent': True, 'integrity': True}, format='json').status_code, 401)
+        self.assertEqual(self.signin(' ').status_code, 400)
+
+    def test_each_person_gets_their_own_attempt(self):
+        sarah = self.as_learner(self.signin('Sarah  Lim').data['learnerId'])
+        ben = self.as_learner(self.signin('Ben Ong').data['learnerId'])
+        self.assertEqual(sarah.get('/api/current/').data['learner']['name'], 'Sarah Lim')
+        s1 = sarah.post('/api/sessions/', {'consent': True, 'integrity': True}, format='json').data['id']
+        s2 = ben.post('/api/sessions/', {'consent': True, 'integrity': True}, format='json').data['id']
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(sarah.get('/api/current/').data['session']['id'], s1)
+
+    def test_unknown_or_real_learner_id_is_not_accepted(self):
+        self.assertIsNone(self.as_learner('LRN-204816').get('/api/current/').data['learner'])
+        self.assertIsNone(self.as_learner('DEMO-NOPE').get('/api/current/').data['learner'])
+
+    def test_clear_removes_demo_learners_only(self):
+        from .models import Learner
+
+        c = self.as_learner(self.signin('Sarah Lim').data['learnerId'])
+        c.post('/api/sessions/', {'consent': True, 'integrity': True}, format='json')
+        self.assertEqual(APIClient().post('/api/dev/demo-learners/clear/').data, {'deleted': 1})
+        self.assertEqual(Learner.objects.count(), 1)  # the pre-loaded test learner stays
+        self.assertEqual(Session.objects.count(), 0)

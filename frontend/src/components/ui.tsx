@@ -83,7 +83,17 @@ export function Checkbox({
   )
 }
 
-export function Modal({ open, children, labelledBy }: { open: boolean; children: ReactNode; labelledBy: string }) {
+export function Modal({
+  open,
+  children,
+  labelledBy,
+  wide = false,
+}: {
+  open: boolean
+  children: ReactNode
+  labelledBy: string
+  wide?: boolean
+}) {
   return (
     <AnimatePresence>
       {open && (
@@ -97,7 +107,7 @@ export function Modal({ open, children, labelledBy }: { open: boolean; children:
             role="dialog"
             aria-modal="true"
             aria-labelledby={labelledBy}
-            className="w-full max-w-md rounded-3xl bg-white p-8 shadow-2xl"
+            className={`w-full ${wide ? 'max-w-3xl' : 'max-w-md'} rounded-3xl bg-white p-8 shadow-2xl`}
             initial={{ opacity: 0, y: 16, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.98 }}

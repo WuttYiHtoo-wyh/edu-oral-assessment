@@ -3,12 +3,14 @@ anyio==4.16.0
 asgiref==3.13.0
 Django==5.2.20
 djangorestframework==3.18.3
+et_xmlfile==2.0.0
 h11==0.16.0
 httpcore2==2.18.0
 httpx2==2.18.0
 idna==3.21
 jiter==0.19.0
 openai==3.63.0
+openpyxl==3.1.5
 pydantic==2.14.4
 pydantic_core==2.50.5
 python-dotenv==1.2.4

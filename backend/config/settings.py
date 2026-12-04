@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -158,7 +159,13 @@ OPENAI_TTS_MODEL = os.environ.get('OPENAI_TTS_MODEL', 'gpt-4o-mini-tts')
 OPENAI_FOLLOW_UP_MODEL = os.environ.get('OPENAI_FOLLOW_UP_MODEL', 'gpt-5.4-mini')
 # Stronger model for rubric marking, double marking (plan.md §7.4).
 OPENAI_MARKING_MODEL = os.environ.get('OPENAI_MARKING_MODEL', 'gpt-5.4')
-ASSESSMENT_MARKING_PARALLEL = True  # tests turn this off (in-memory SQLite is per connection)
+ASSESSMENT_MARKING_PARALLEL = True
+ASSESSMENT_BACKGROUND_VOICE = True
+# Demo guest sign-in (plan.md D31): each visitor types a name and gets their own demo learner.
+# On by default only in development; replaced by eduCLaaS Microsoft login (Phase 7).
+ASSESSMENT_DEMO_SIGNIN = os.environ.get('DEMO_SIGNIN', '1' if DEBUG else '0') == '1'
+if 'test' in sys.argv:  # tests use the single test learner unless a test turns demo sign-in on
+    ASSESSMENT_DEMO_SIGNIN = False  # generate voice for saved questions in a background thread  # tests turn this off (in-memory SQLite is per connection)
 OPENAI_TTS_VOICE = os.environ.get('OPENAI_TTS_VOICE', 'marin')
 OPENAI_TTS_INSTRUCTIONS = os.environ.get(
     'OPENAI_TTS_INSTRUCTIONS',

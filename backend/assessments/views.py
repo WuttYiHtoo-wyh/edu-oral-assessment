@@ -14,11 +14,22 @@ from .models import Answer, Assessment, Criterion, Learner, Session, SessionQues
 from .script import assessor_script, script_lines
 
 
-def _demo_learner_and_assessment():
-    """Phases 1–6: one pre-loaded learner and one assessment (plan.md D15)."""
-    learner = Learner.objects.order_by('id').first()
+DEMO_HEADER = 'HTTP_X_DEMO_LEARNER'
+
+
+def _demo_learner_and_assessment(request=None):
+    """The learner for this request, and the assessment.
+
+    Demo guest sign-in (D31): the browser sends its demo learner id in the X-Demo-Learner
+    header; no valid id means "not signed in" (learner None). Otherwise the single
+    pre-loaded test learner is used (D15).
+    """
     assessment = Assessment.objects.order_by('id').first()
-    return learner, assessment
+    if settings.ASSESSMENT_DEMO_SIGNIN:
+        learner_id = (request.META.get(DEMO_HEADER, '') if request is not None else '').strip()
+        learner = Learner.objects.filter(learner_id=learner_id, is_demo=True).first() if learner_id else None
+        return learner, assessment
+    return Learner.objects.filter(is_demo=False).order_by('id').first(), assessment
 
 
 def _assessment_json(a: Assessment) -> dict:
@@ -92,15 +103,16 @@ def _error(e: services.FlowError) -> Response:
 @api_view(['GET'])
 def current(request):
     """Learner, assessment settings, rubric and any existing attempt."""
-    learner, assessment = _demo_learner_and_assessment()
-    if not learner or not assessment:
+    learner, assessment = _demo_learner_and_assessment(request)
+    if not assessment or (not learner and not settings.ASSESSMENT_DEMO_SIGNIN):
         return Response(
             {'detail': 'No sample data. Run: python manage.py seed_demo'}, status=status.HTTP_503_SERVICE_UNAVAILABLE
         )
-    session = Session.objects.filter(learner=learner, assessment=assessment).first()
+    session = Session.objects.filter(learner=learner, assessment=assessment).first() if learner else None
     return Response(
         {
-            'learner': {'id': learner.learner_id, 'name': learner.name, 'email': learner.email},
+            'learner': {'id': learner.learner_id, 'name': learner.name, 'email': learner.email} if learner else None,
+            'demoSignin': settings.ASSESSMENT_DEMO_SIGNIN,
             'assessment': _assessment_json(assessment),
             'criteria': [
                 {'id': c.code, 'name': c.name, 'weight': c.weight, 'description': c.description}
@@ -116,7 +128,9 @@ def current(request):
 @api_view(['POST'])
 def start_session(request):
     """Start the single attempt, or resume it if already in progress."""
-    learner, assessment = _demo_learner_and_assessment()
+    learner, assessment = _demo_learner_and_assessment(request)
+    if learner is None:
+        return Response({'detail': 'Please sign in with your name first.'}, status=status.HTTP_401_UNAUTHORIZED)
     try:
         session = services.start_or_resume(
             learner,
@@ -281,14 +295,43 @@ def dev_reset(request):
     """Development only: delete the sample learner's attempt so the flow can be tested again."""
     if not settings.DEBUG:
         return Response({'detail': 'Not available.'}, status=status.HTTP_404_NOT_FOUND)
-    learner, assessment = _demo_learner_and_assessment()
-    deleted, _ = Session.objects.filter(learner=learner, assessment=assessment).delete()
+    learner, assessment = _demo_learner_and_assessment(request)
+    deleted, _ = Session.objects.filter(learner=learner, assessment=assessment).delete() if learner else (0, None)
     return Response({'reset': bool(deleted)})
+
+
+@api_view(['POST'])
+def demo_signin(request):
+    """Demo guest sign-in (D31): creates a new demo learner for the name typed, with its own attempt."""
+    if not settings.ASSESSMENT_DEMO_SIGNIN:
+        return Response({'detail': 'Not available.'}, status=status.HTTP_404_NOT_FOUND)
+    name = ' '.join(str(request.data.get('name') or '').split())
+    if not 2 <= len(name) <= 60:
+        return Response({'detail': 'Please enter your name (2 to 60 characters).'}, status=status.HTTP_400_BAD_REQUEST)
+    import secrets
+
+    learner = Learner.objects.create(learner_id=f'DEMO-{secrets.token_hex(6).upper()}', name=name, is_demo=True)
+    return Response({'learnerId': learner.learner_id, 'name': learner.name}, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+def clear_demo_learners(request):
+    """Development only: delete every demo learner with their attempts and recordings."""
+    if not settings.DEBUG:
+        return Response({'detail': 'Not available.'}, status=status.HTTP_404_NOT_FOUND)
+    learners = Learner.objects.filter(is_demo=True)
+    count = learners.count()
+    for learner in learners:  # one by one, so each recording file is deleted too
+        for session in learner.sessions.all():
+            for answer in Answer.objects.filter(session_question__session=session):
+                answer.delete()
+        learner.delete()
+    return Response({'deleted': count})
 
 
 def _allowed_speech(text: str) -> bool:
     """Only the assessor's own lines can be voiced, so the endpoint can't be used as a free TTS service."""
-    _, assessment = _demo_learner_and_assessment()
+    assessment = Assessment.objects.order_by('id').first()
     if not assessment:
         return False
     if text in script_lines(assessment):
@@ -336,7 +379,7 @@ def practice_transcribe(request):
         return Response({'detail': 'No recording received.'}, status=status.HTTP_400_BAD_REQUEST)
     if audio.size > settings.ASSESSMENT_MAX_AUDIO_BYTES:
         return Response({'detail': 'The recording is too large.'}, status=413)
-    _, assessment = _demo_learner_and_assessment()
+    assessment = Assessment.objects.order_by('id').first()
     prompt = assessor_script(assessment)['practiceQuestion'] if assessment else ''
     try:
         text = ai.transcribe_audio(audio, prompt=prompt)

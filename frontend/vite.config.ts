@@ -6,6 +6,8 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
+    // Allow ngrok demo links (https://xxxx.ngrok-free.app) to reach the dev server.
+    allowedHosts: ['.ngrok-free.app', '.ngrok-free.dev', '.ngrok.app', '.ngrok.io'],
     // Forward API and uploaded media requests to the Django backend.
     proxy: {
       '/api': 'http://127.0.0.1:8000',

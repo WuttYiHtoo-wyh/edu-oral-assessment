@@ -21,11 +21,13 @@ export function PrototypePanel({
   onJump,
   onError,
   onReset,
+  onClearDemo,
 }: {
   screen: Screen
   onJump: (s: Screen) => void
   onError: (k: ErrorKind) => void
   onReset: () => Promise<void>
+  onClearDemo?: () => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -88,6 +90,24 @@ export function PrototypePanel({
             >
               {resetting ? 'Resetting…' : 'Reset attempt (start over)'}
             </button>
+            {onClearDemo && (
+              <button
+                onClick={async () => {
+                  if (!window.confirm('Delete every demo learner, with their attempts, results and recordings?')) return
+                  await onClearDemo()
+                  setOpen(false)
+                }}
+                className="mt-2 block w-full rounded-lg px-3 py-2 text-center text-navy-100 ring-1 ring-white/15 hover:bg-white/10"
+              >
+                Delete all demo learners
+              </button>
+            )}
+            <a
+              href="/educator"
+              className="mt-2 block rounded-lg px-3 py-2 text-center text-navy-100 ring-1 ring-white/15 hover:bg-white/10"
+            >
+              Open Educator area
+            </a>
             <label className="mt-2 flex cursor-pointer items-center justify-between rounded-lg px-3 py-1.5 text-navy-200 hover:bg-white/10">
               Assessor voice
               <input type="checkbox" checked={voiceOn} onChange={(e) => setVoiceOn(e.target.checked)} />

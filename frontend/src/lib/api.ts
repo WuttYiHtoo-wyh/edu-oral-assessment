@@ -2,6 +2,7 @@
 // In development, Vite proxies /api to http://127.0.0.1:8000 (vite.config.ts).
 
 import type { PendingAnswer } from './pendingStore'
+import { demoLearner } from './demoLearner'
 import { extensionFor } from './recorder'
 
 export type Learner = { id: string; name: string; email: string }
@@ -37,7 +38,8 @@ export type AssessorScript = {
 }
 
 export type CurrentData = {
-  learner: Learner
+  learner: Learner | null // null = demo guest sign-in is on and this browser has not signed in yet
+  demoSignin: boolean
   assessment: AssessmentSettings
   criteria: Criterion[]
   session: { id: number; status: 'in_progress' | 'completed' } | null
@@ -112,31 +114,40 @@ export type ResultData = {
 
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  fields: Record<string, string>
+  constructor(message: string, status: number, fields: Record<string, string> = {}) {
     super(message)
     this.status = status
+    this.fields = fields
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response
   try {
     // FormData bodies (uploads) set their own multipart Content-Type.
     const json = !(init?.body instanceof FormData)
+    const demoId = demoLearner.id()
     res = await fetch(`/api${path}`, {
       ...init,
-      headers: { ...(json ? { 'Content-Type': 'application/json' } : {}), ...(init?.headers ?? {}) },
+      headers: {
+        ...(json ? { 'Content-Type': 'application/json' } : {}),
+        ...(demoId ? { 'X-Demo-Learner': demoId } : {}),
+        ...(init?.headers ?? {}),
+      },
     })
   } catch {
     throw new ApiError('We couldn’t reach the assessment server. Check your connection and try again.', 0)
   }
+  if (res.status === 204) return undefined as T
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {
     const fallback =
       res.status >= 500 && res.status !== 503
         ? 'The assessment server isn’t responding. Is the backend running?'
         : `Request failed (${res.status}).`
-    throw new ApiError((body as { detail?: string }).detail ?? fallback, res.status)
+    const b = body as { detail?: string; errors?: Record<string, string> }
+    throw new ApiError(b.detail ?? fallback, res.status, b.errors ?? {})
   }
   return body as T
 }
@@ -175,4 +186,6 @@ export const api = {
   complete: (sessionId: number) => post<ResultData>(`/sessions/${sessionId}/complete/`),
   result: (sessionId: number) => request<ResultData>(`/sessions/${sessionId}/result/`),
   devReset: () => post<{ reset: boolean }>('/dev/reset/'),
+  demoSignin: (name: string) => post<{ learnerId: string; name: string }>('/demo/signin/', { name }),
+  clearDemoLearners: () => post<{ deleted: number }>('/dev/demo-learners/clear/'),
 }

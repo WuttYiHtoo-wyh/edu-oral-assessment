@@ -5,7 +5,9 @@ import { PrototypePanel, type Screen } from './components/PrototypePanel'
 import { StatusScreen } from './components/StatusScreen'
 import { api, type CurrentData, type ResultData } from './lib/api'
 import { AppDataContext } from './lib/appData'
+import { demoLearner } from './lib/demoLearner'
 import { cancelSpeech, prefetchSpeech, setVoiceSource } from './lib/speech'
+import { DemoSigninScreen } from './screens/DemoSigninScreen'
 import { AccessScreen } from './screens/AccessScreen'
 import { AssessmentRoom } from './screens/AssessmentRoom'
 import { DeviceCheckScreen } from './screens/DeviceCheckScreen'
@@ -67,13 +69,25 @@ export default function App() {
     if (s === 'room') setAgreement({ consent: true, integrity: true })
     go(s)
   }
-  const resetAttempt = async () => {
-    await api.devReset()
+  const startOver = async () => {
     setResult(null)
     setResuming(false)
     setAgreement({ consent: false, integrity: false })
     await refresh()
     go('access')
+  }
+  const resetAttempt = async () => {
+    await api.devReset()
+    await startOver()
+  }
+  // Demo guest sign-in: sign out so the next person (or a new attempt) starts with a name.
+  const switchPerson = async () => {
+    demoLearner.clear()
+    await startOver()
+  }
+  const clearDemoLearners = async () => {
+    await api.clearDemoLearners()
+    await switchPerson()
   }
 
   if (load.state === 'loading') return <StatusScreen title="Preparing your assessment…" />
@@ -90,8 +104,12 @@ export default function App() {
       />
     )
 
+  const data = load.data
+  if (!data.learner)
+    return <DemoSigninScreen data={data} onSignedIn={startOver} />
+
   return (
-    <AppDataContext.Provider value={load.data}>
+    <AppDataContext.Provider value={{ ...data, learner: data.learner }}>
       <MotionConfig reducedMotion="user">
         <AnimatePresence mode="wait">
           <motion.div
@@ -109,6 +127,7 @@ export default function App() {
                   go('device')
                 }}
                 onViewResults={() => go('results')}
+                onSwitchPerson={switchPerson}
               />
             )}
             {screen === 'welcome' && (
@@ -125,12 +144,20 @@ export default function App() {
               <AssessmentRoom consent={agreement.consent} integrity={agreement.integrity} onComplete={finishRoom} />
             )}
             {screen === 'marking' && <MarkingScreen sessionId={sessionId} onDone={showResults} />}
-            {screen === 'results' && <ResultsScreen sessionId={sessionId} initial={result} />}
+            {screen === 'results' && (
+              <ResultsScreen sessionId={sessionId} initial={result} onNewDemoAttempt={switchPerson} />
+            )}
           </motion.div>
         </AnimatePresence>
 
         <ErrorOverlay kind={error} onClose={() => setError(null)} />
-        <PrototypePanel screen={screen} onJump={jump} onError={setError} onReset={resetAttempt} />
+        <PrototypePanel
+          screen={screen}
+          onJump={jump}
+          onError={setError}
+          onReset={resetAttempt}
+          onClearDemo={data.demoSignin ? clearDemoLearners : undefined}
+        />
       </MotionConfig>
     </AppDataContext.Provider>
   )

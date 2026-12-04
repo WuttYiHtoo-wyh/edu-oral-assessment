@@ -1,0 +1,23 @@
+# Secrets: never commit API keys
+.env
+.env.*
+!.env.example
+
+# Python / Django (Phase 2 backend)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+db.sqlite3
+media/
+staticfiles/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
